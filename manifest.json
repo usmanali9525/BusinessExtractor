@@ -1,0 +1,11 @@
+{
+  "manifest_version": 3,
+  "name": "Business Extractor for Google Maps",
+  "version": "1.2.0",
+  "description": "Extract business name, phone, address and website from Google Maps search results to CSV.",
+  "permissions": ["activeTab", "scripting", "storage"],
+  "action": {
+    "default_title": "Business Extractor",
+    "default_popup": "popup.html"
+  }
+}
