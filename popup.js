@@ -97,10 +97,14 @@ $('start').addEventListener('click', async () => {
 });
 
 $('stop').addEventListener('click', async () => {
+  $('stop').disabled = true;
   try {
     await send('stop', { inject: false });
-  } catch (_) {}
-  setRunning(false);
+    // Start/Clear re-enable when the extractor reports it has finished (running: false).
+    $('status').textContent = 'Stopping…';
+  } catch (_) {
+    setRunning(false); // extractor isn't there any more (tab reloaded/closed)
+  }
 });
 
 $('download').addEventListener('click', async () => {

@@ -2,14 +2,27 @@
 // result in the left-hand results list, reads the details panel, then scrolls the list to
 // load more. Runs until the user presses Stop or the list ends.
 (() => {
-  let running = false;
+  let running = false; // false once Stop is pressed
+  let generation = 0; // bumped on every Start; an older run sees the change and ends
+  let loop = null; // the active run, until it has fully finished
+  // Place ids opened this run (kept or skipped), so the same listing isn't opened twice.
+  const opened = new Set();
 
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const jitter = (min, max) => sleep(min + Math.random() * (max - min));
 
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (msg.cmd === 'start') {
-      if (!running) run();
+      if (!running) {
+        running = true;
+        const gen = ++generation;
+        // If a stopped run is still finishing its last business, wait for it first.
+        const done = (loop || Promise.resolve()).then(() => run(gen));
+        loop = done;
+        done.finally(() => {
+          if (loop === done) loop = null;
+        });
+      }
       sendResponse({ running: true });
     } else if (msg.cmd === 'stop') {
       running = false;
@@ -20,6 +33,23 @@
   });
 
   const setState = (state) => chrome.storage.local.set(state);
+
+  // When the list is cleared from the popup, forget what this run has already opened.
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area === 'local' && changes.results && !(changes.results.newValue || []).length) opened.clear();
+  });
+
+  // Storage is the only copy of the list: re-read it before every save so a Clear
+  // made in the meantime is respected and never overwritten.
+  async function saveRecord(record) {
+    const { results = [], skipped = 0 } = await chrome.storage.local.get(['results', 'skipped']);
+    if (BX.makeIndex(results).has(record)) {
+      await setState({ skipped: skipped + 1 });
+    } else {
+      results.push(record);
+      await setState({ results });
+    }
+  }
 
   // Stable id for a listing, taken from its place link (the "!1s0x...:0x..." feature id).
   function keyOf(a) {
@@ -152,14 +182,13 @@
     return !!feed.querySelector('.HlvSq') || /reached the end of the list/i.test(feed.innerText);
   }
 
-  async function run() {
-    running = true;
-    const stored = await chrome.storage.local.get(['results', 'skipped']);
+  async function run(gen) {
+    const alive = () => running && gen === generation;
+    if (!alive()) return; // Stop (or a newer Start) came while waiting for the previous run
+    const stored = await chrome.storage.local.get('results');
     const results = BX.dedupe(stored.results || []);
-    let skipped = stored.skipped || 0;
-    const index = BX.makeIndex(results);
-    // Place ids already opened (kept or skipped), so we never open the same listing twice.
-    const opened = new Set(results.map((r) => r.key));
+    opened.clear();
+    results.forEach((r) => opened.add(r.key));
     let idleScrolls = 0;
     let finalStatus = 'Stopped.';
 
@@ -168,7 +197,7 @@
     await setState({ running: true, status: 'Running…', results, ...(query ? { query } : {}) });
 
     try {
-      while (running) {
+      while (alive()) {
         const feed = document.querySelector('div[role="feed"]');
         if (!feed) {
           finalStatus = 'No results list found. Search Google Maps first (e.g. "plumbers in Austin") and keep the list visible.';
@@ -195,23 +224,14 @@
 
         idleScrolls = 0;
         for (const link of links) {
-          if (!running) break;
+          if (!alive()) break;
           const key = keyOf(link);
           opened.add(key);
           const name = link.getAttribute('aria-label') || '';
           await setState({ status: `Reading: ${name}` });
           const data = await openAndExtract(link, name);
-          if (data) {
-            const record = { key, ...data, query, collectedAt: new Date().toISOString().slice(0, 10) };
-            if (index.has(record)) {
-              skipped++;
-              await setState({ skipped });
-            } else {
-              index.add(record);
-              results.push(record);
-              await setState({ results });
-            }
-          }
+          if (!alive()) break; // stopped mid-read: don't save
+          if (data) await saveRecord({ key, ...data, query, collectedAt: new Date().toISOString().slice(0, 10) });
           await jitter(600, 1200);
         }
       }
@@ -219,6 +239,7 @@
       finalStatus = 'Error: ' + e.message;
     }
 
+    if (gen !== generation) return; // a newer run has taken over; leave the state to it
     running = false;
     try {
       await setState({ running: false, status: finalStatus });
