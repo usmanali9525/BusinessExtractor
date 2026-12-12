@@ -69,15 +69,56 @@
     return text;
   }
 
-  // Website links are sometimes wrapped in a google.com/url?q=... redirect.
+  const isGoogleHost = (host) => /(^|\.)(google\.[a-z.]+|gstatic\.com|googleadservices\.com)$/i.test(host);
+
+  // Website links are sometimes wrapped in a google.com/url?q=... redirect, or an
+  // ad click link (/aclk?...&adurl=...) for sponsored listings.
   function unwrapUrl(href) {
     try {
       const u = new URL(href);
-      if (/(^|\.)google\./.test(u.hostname) && u.pathname === '/url') {
-        return u.searchParams.get('q') || u.searchParams.get('url') || href;
+      if (isGoogleHost(u.hostname) && /^\/(url|aclk|pagead\/aclk)$/.test(u.pathname)) {
+        return u.searchParams.get('q') || u.searchParams.get('url') || u.searchParams.get('adurl') || href;
       }
     } catch (_) {}
     return href;
+  }
+
+  // A bare domain as Google shows it in the website row, e.g. "pvplumbingwater.com".
+  const DOMAIN_RE = /^(?:https?:\/\/)?(?:www\.)?(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}(?:[/?#]\S*)?$/i;
+
+  // The website for one row: its link if that points off Google, else the domain it shows.
+  function websiteUrl(el) {
+    const a = el.closest('a[href]') || el.querySelector('a[href]');
+    if (a) {
+      const href = unwrapUrl(a.href);
+      try {
+        if (/^https?:$/.test(new URL(href).protocol) && !isGoogleHost(new URL(href).hostname)) return href;
+      } catch (_) {}
+    }
+    const text = rowText(el);
+    if (DOMAIN_RE.test(text)) return /^https?:\/\//i.test(text) ? text : 'https://' + text;
+    return '';
+  }
+
+  // The business website in a details panel or results card. Google doesn't always mark the
+  // row the same way, so try the known markers, then any info row (.AeaXub) showing a domain.
+  function websiteFrom(root) {
+    if (!root) return '';
+    const marked = root.querySelectorAll(
+      '[data-item-id="authority"], a[aria-label^="Website" i], [data-tooltip="Open website"], a[data-value="Website"], a.lcr4fd'
+    );
+    for (const el of marked) {
+      const url = websiteUrl(el);
+      if (url) return url;
+    }
+    for (const row of root.querySelectorAll('.AeaXub')) {
+      // Skip rows that belong to something else: address, phone, plus code, menu, booking...
+      const owner = row.closest('[data-item-id]');
+      if (owner && owner.getAttribute('data-item-id') !== 'authority') continue;
+      const url = websiteUrl(row);
+      if (url) return url;
+    }
+    return '';
   }
 
   // The details panel for this business: matched on its label or its heading.
@@ -129,13 +170,12 @@
 
   // Whatever the results-list card itself shows, used when the details panel doesn't load.
   function fromCard(link, card, name) {
-    const web = card?.querySelector('a[data-value="Website"], a.lcr4fd');
     return {
       name: cleanText(name),
       category: '',
       phone: cleanText(card?.querySelector('.UsdlK')?.textContent),
       address: '',
-      website: web ? unwrapUrl(web.href) : '',
+      website: websiteFrom(card),
       ...ratingInfo(null, card),
       status: card ? businessStatus(card) : '',
       mapsUrl: link.href.split('?')[0],
@@ -157,7 +197,7 @@
 
     // Give the info rows a moment to render.
     await waitFor(
-      () => panel.querySelector('[data-item-id="address"], [data-item-id^="phone:tel:"], a[data-item-id="authority"]'),
+      () => panel.querySelector('[data-item-id="address"], [data-item-id^="phone:tel:"], [data-item-id="authority"], .AeaXub'),
       2500
     );
     await sleep(300);
@@ -166,7 +206,8 @@
     let phone = rowText(phoneEl);
     if (!phone && phoneEl) phone = phoneEl.getAttribute('data-item-id').replace('phone:tel:', '');
 
-    const webEl = panel.querySelector('a[data-item-id="authority"]');
+    // The website row can render a little after the others: give it a short extra wait.
+    const website = websiteFrom(panel) || (await waitFor(() => websiteFrom(panel), 1500)) || '';
     const categoryEl = panel.querySelector('button[jsaction*="category"]') || panel.querySelector('.DkEaL');
 
     return {
@@ -174,7 +215,7 @@
       category: cleanText(categoryEl?.textContent),
       phone,
       address: rowText(panel.querySelector('[data-item-id="address"]')),
-      website: webEl ? unwrapUrl(webEl.href) : '',
+      website,
       ...ratingInfo(panel, card),
       status: businessStatus(panel),
       mapsUrl: link.href.split('?')[0],
