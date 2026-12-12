@@ -1,12 +1,11 @@
 // Injected into the Google Maps tab by the popup (after shared.js). Clicks through every
 // result in the left-hand results list, reads the details panel, then scrolls the list to
-// load more. Runs until the user presses Stop or the list ends.
+// load more. Runs until the user presses Stop or the list ends. Every listing is saved:
+// there is no duplicate checking.
 (() => {
   let running = false; // false once Stop is pressed
   let generation = 0; // bumped on every Start; an older run sees the change and ends
   let loop = null; // the active run, until it has fully finished
-  // Place ids opened this run (kept or skipped), so the same listing isn't opened twice.
-  const opened = new Set();
 
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const jitter = (min, max) => sleep(min + Math.random() * (max - min));
@@ -34,28 +33,11 @@
 
   const setState = (state) => chrome.storage.local.set(state);
 
-  // When the list is cleared from the popup, forget what this run has already opened.
-  chrome.storage.onChanged.addListener((changes, area) => {
-    if (area === 'local' && changes.results && !(changes.results.newValue || []).length) opened.clear();
-  });
-
-  // Storage is the only copy of the list: re-read it before every save so a Clear
-  // made in the meantime is respected and never overwritten.
+  // Append to the saved list. It is re-read each time so a Clear made meanwhile is respected.
   async function saveRecord(record) {
-    const { results = [], skipped = 0 } = await chrome.storage.local.get(['results', 'skipped']);
-    if (BX.makeIndex(results).has(record)) {
-      await setState({ skipped: skipped + 1 });
-    } else {
-      results.push(record);
-      await setState({ results });
-    }
-  }
-
-  // Stable id for a listing, taken from its place link (the "!1s0x...:0x..." feature id).
-  function keyOf(a) {
-    const href = a.href || '';
-    const m = href.match(/!1s([^!?]+)/);
-    return m ? m[1] : href.split('?')[0];
+    const { results = [] } = await chrome.storage.local.get('results');
+    results.push(record);
+    await setState({ results });
   }
 
   async function waitFor(fn, timeout = 8000, interval = 150) {
@@ -72,6 +54,8 @@
   function cleanText(s) {
     return (s || '').replace(/[-]/g, '').replace(/\s+/g, ' ').trim();
   }
+
+  const sameName = (a, b) => cleanText(a).normalize('NFC').toLowerCase() === cleanText(b).normalize('NFC').toLowerCase();
 
   // Visible text of an info row (address/phone), falling back to its aria-label "Label: value".
   function rowText(el) {
@@ -96,9 +80,12 @@
     return href;
   }
 
+  // The details panel for this business: matched on its label or its heading.
   function findPanel(name) {
-    return [...document.querySelectorAll('div[role="main"][aria-label]')].find(
-      (el) => el.getAttribute('aria-label') === name
+    return [...document.querySelectorAll('div[role="main"]')].find(
+      (el) =>
+        !el.querySelector('div[role="feed"]') &&
+        (sameName(el.getAttribute('aria-label'), name) || sameName(el.querySelector('h1')?.textContent, name))
     );
   }
 
@@ -112,7 +99,7 @@
   function ratingInfo(panel, card) {
     let rating = '';
     let reviews = '';
-    const box = panel.querySelector('.F7nice');
+    const box = panel?.querySelector('.F7nice');
     if (box) {
       rating = parseRating(box.querySelector('span[aria-hidden="true"]')?.textContent);
       const m = box.textContent.match(/\(([\d.,\s  ]+)\)/);
@@ -132,12 +119,28 @@
     return { rating, reviews };
   }
 
-  function businessStatus(panel) {
-    const el = [...panel.querySelectorAll('span, div')].find((e) =>
+  function businessStatus(el) {
+    const hit = [...el.querySelectorAll('span, div')].find((e) =>
       /^(permanently|temporarily) closed$/i.test(e.textContent.trim())
     );
-    if (!el) return 'Operational';
-    return /permanently/i.test(el.textContent) ? 'Permanently closed' : 'Temporarily closed';
+    if (!hit) return 'Operational';
+    return /permanently/i.test(hit.textContent) ? 'Permanently closed' : 'Temporarily closed';
+  }
+
+  // Whatever the results-list card itself shows, used when the details panel doesn't load.
+  function fromCard(link, card, name) {
+    const web = card?.querySelector('a[data-value="Website"], a.lcr4fd');
+    return {
+      name: cleanText(name),
+      category: '',
+      phone: cleanText(card?.querySelector('.UsdlK')?.textContent),
+      address: '',
+      website: web ? unwrapUrl(web.href) : '',
+      ...ratingInfo(null, card),
+      status: card ? businessStatus(card) : '',
+      mapsUrl: link.href.split('?')[0],
+      note: 'Partial: details panel did not load',
+    };
   }
 
   async function openAndExtract(link, name) {
@@ -149,8 +152,8 @@
     // Wait for the URL to change (guards against two branches with the same name),
     // then for the details panel of this business to appear.
     await waitFor(() => location.href !== before, 5000);
-    const panel = await waitFor(() => findPanel(name), 8000);
-    if (!panel) return null;
+    const panel = await waitFor(() => findPanel(name), 10000);
+    if (!panel) return fromCard(link, card, name);
 
     // Give the info rows a moment to render.
     await waitFor(
@@ -167,7 +170,7 @@
     const categoryEl = panel.querySelector('button[jsaction*="category"]') || panel.querySelector('.DkEaL');
 
     return {
-      name: cleanText(panel.querySelector('h1')?.textContent) || name,
+      name: cleanText(panel.querySelector('h1')?.textContent) || cleanText(name),
       category: cleanText(categoryEl?.textContent),
       phone,
       address: rowText(panel.querySelector('[data-item-id="address"]')),
@@ -175,6 +178,7 @@
       ...ratingInfo(panel, card),
       status: businessStatus(panel),
       mapsUrl: link.href.split('?')[0],
+      note: '',
     };
   }
 
@@ -185,16 +189,17 @@
   async function run(gen) {
     const alive = () => running && gen === generation;
     if (!alive()) return; // Stop (or a newer Start) came while waiting for the previous run
-    const stored = await chrome.storage.local.get('results');
-    const results = BX.dedupe(stored.results || []);
-    opened.clear();
-    results.forEach((r) => opened.add(r.key));
+
+    // Listings already opened in THIS run, only so the loop moves on down the list.
+    // Not compared with previously saved data. Starts empty on every Start.
+    const opened = new Set();
+    const linkId = (a) => a.href.split('?')[0];
     let idleScrolls = 0;
     let finalStatus = 'Stopped.';
 
     const queryMatch = location.pathname.match(/\/maps\/search\/([^/]+)/);
     const query = queryMatch ? decodeURIComponent(queryMatch[1].replace(/\+/g, ' ')) : '';
-    await setState({ running: true, status: 'Running…', results, ...(query ? { query } : {}) });
+    await setState({ running: true, status: 'Running…', ...(query ? { query } : {}) });
 
     try {
       while (alive()) {
@@ -204,7 +209,7 @@
           break;
         }
 
-        const links = [...feed.querySelectorAll('a[href*="/maps/place/"]')].filter((a) => !opened.has(keyOf(a)));
+        const links = [...feed.querySelectorAll('a[href*="/maps/place/"]')].filter((a) => !opened.has(linkId(a)));
 
         if (links.length === 0) {
           if (reachedEnd(feed)) {
@@ -225,13 +230,12 @@
         idleScrolls = 0;
         for (const link of links) {
           if (!alive()) break;
-          const key = keyOf(link);
-          opened.add(key);
+          opened.add(linkId(link));
           const name = link.getAttribute('aria-label') || '';
           await setState({ status: `Reading: ${name}` });
           const data = await openAndExtract(link, name);
           if (!alive()) break; // stopped mid-read: don't save
-          if (data) await saveRecord({ key, ...data, query, collectedAt: new Date().toISOString().slice(0, 10) });
+          await saveRecord({ ...data, query, collectedAt: new Date().toISOString().slice(0, 10) });
           await jitter(600, 1200);
         }
       }

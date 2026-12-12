@@ -1,6 +1,6 @@
 const $ = (id) => document.getElementById(id);
 const MAPS_URL = /^https:\/\/(www\.)?google\.[a-z.]+\/maps/;
-const STATE_KEYS = ['results', 'status', 'skipped'];
+const STATE_KEYS = ['results', 'status'];
 
 async function activeTab() {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
@@ -26,12 +26,11 @@ function setRunning(running) {
   $('clear').disabled = running;
 }
 
-function render({ results = [], status = '', skipped = 0 }) {
+function render({ results = [], status = '' }) {
   const needs = results.filter((r) => BX.needsWebsite(r.website)).length;
   $('count').textContent = results.length;
   $('leads').textContent = needs;
   $('own').textContent = results.length - needs;
-  $('skipped').textContent = skipped;
   $('status').textContent = status;
   const tbody = $('preview');
   tbody.textContent = '';
@@ -62,6 +61,7 @@ const COLUMNS = [
   ['Google Maps Link', (r) => r.mapsUrl],
   ['Search Query', (r) => r.query],
   ['Collected On', (r) => r.collectedAt],
+  ['Note', (r) => r.note],
 ];
 
 function csvCell(v) {
@@ -75,16 +75,6 @@ function toCsv(results) {
   return lines.map((row) => row.map(csvCell).join(',')).join('\r\n');
 }
 
-function applyFilters(results) {
-  const filter = $('filter').value;
-  return BX.dedupe(results).filter((r) => {
-    if ($('skipClosed').checked && /closed/i.test(r.status || '')) return false;
-    if (filter === 'leads') return BX.needsWebsite(r.website);
-    if (filter === 'none') return !r.website;
-    if (filter === 'own') return !BX.needsWebsite(r.website);
-    return true;
-  });
-}
 
 // ---- Buttons ----
 $('start').addEventListener('click', async () => {
@@ -109,19 +99,18 @@ $('stop').addEventListener('click', async () => {
 
 $('download').addEventListener('click', async () => {
   const { results = [], query = '' } = await chrome.storage.local.get(['results', 'query']);
-  const rows = applyFilters(results);
+  const rows = results;
   if (!rows.length) {
-    $('status').textContent = results.length ? 'No businesses match the export options.' : 'Nothing to download yet.';
+    $('status').textContent = 'Nothing to download yet.';
     return;
   }
   // BOM so Excel opens UTF-8 (accents, non-Latin names) correctly.
   const blob = new Blob(['\uFEFF' + toCsv(rows)], { type: 'text/csv;charset=utf-8' });
   const slug = query.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
-  const suffix = { leads: '-need-website', none: '-no-website', own: '-with-website' }[$('filter').value] || '';
   const date = new Date().toISOString().slice(0, 10);
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
-  a.download = `google-maps-${slug || 'businesses'}${suffix}-${date}.csv`;
+  a.download = `google-maps-${slug || 'businesses'}-${date}.csv`;
   a.click();
   URL.revokeObjectURL(a.href);
   $('status').textContent = `Exported ${rows.length} businesses.`;
@@ -129,15 +118,8 @@ $('download').addEventListener('click', async () => {
 
 $('clear').addEventListener('click', async () => {
   if (!confirm('Delete all collected businesses?')) return;
-  await chrome.storage.local.set({ results: [], skipped: 0, status: 'Cleared.', query: '' });
+  await chrome.storage.local.set({ results: [], status: 'Cleared.', query: '' });
 });
-
-// Remember export options between popup openings.
-for (const id of ['filter', 'skipClosed']) {
-  $(id).addEventListener('change', () =>
-    chrome.storage.local.set({ exportPrefs: { filter: $('filter').value, skipClosed: $('skipClosed').checked } })
-  );
-}
 
 chrome.storage.onChanged.addListener(async (changes, area) => {
   if (area !== 'local') return;
@@ -146,11 +128,6 @@ chrome.storage.onChanged.addListener(async (changes, area) => {
 });
 
 (async () => {
-  const { exportPrefs } = await chrome.storage.local.get('exportPrefs');
-  if (exportPrefs) {
-    if ($('filter').querySelector(`option[value="${exportPrefs.filter}"]`)) $('filter').value = exportPrefs.filter;
-    $('skipClosed').checked = exportPrefs.skipClosed;
-  }
   render(await chrome.storage.local.get(STATE_KEYS));
   try {
     const res = await send('status', { inject: false });

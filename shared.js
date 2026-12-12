@@ -59,44 +59,5 @@
 
   const needsWebsite = (url) => websiteType(url) !== WEBSITE_TYPES.OWN;
 
-
-  // ---- Duplicate detection ----
-  // Two records are the same business if they share any of:
-  //   the Google place id, the phone number (last 10 digits), or name + address.
-  const norm = (s) =>
-    (s || '').toLowerCase().normalize('NFKD').replace(/[̀-ͯ]/g, '').replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
-
-  function dupKeys(r) {
-    const keys = [];
-    if (r.key) keys.push('id:' + r.key);
-    const digits = (r.phone || '').replace(/\D/g, '');
-    if (digits.length >= 7) keys.push('ph:' + digits.slice(-10));
-    const name = norm(r.name);
-    const addr = norm(r.address);
-    if (name && addr) keys.push('na:' + name + '|' + addr);
-    return keys;
-  }
-
-  function makeIndex(records = []) {
-    const seen = new Set();
-    const index = {
-      has: (r) => dupKeys(r).some((k) => seen.has(k)),
-      add: (r) => dupKeys(r).forEach((k) => seen.add(k)),
-    };
-    records.forEach(index.add);
-    return index;
-  }
-
-  function dedupe(records = []) {
-    const index = makeIndex();
-    const out = [];
-    for (const r of records) {
-      if (index.has(r)) continue;
-      index.add(r);
-      out.push(r);
-    }
-    return out;
-  }
-
-  globalThis.BX = { websiteType, needsWebsite, WEBSITE_TYPES, makeIndex, dedupe };
+  globalThis.BX = { websiteType, needsWebsite, WEBSITE_TYPES };
 })();
